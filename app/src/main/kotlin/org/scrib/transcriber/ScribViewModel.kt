@@ -113,6 +113,11 @@ class ScribViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
     private fun str(id: Int, vararg args: Any): String = ctx.getString(id, *args)
 
+    private fun modelBadge(fileName: String, multilingual: Boolean): String =
+        ModelCatalog.gigaamLanguages(fileName)?.joinToString(" / ") { code ->
+            str(LanguageCatalog.LANGUAGES.first { it.code == code }.nameRes)
+        } ?: str(if (multilingual) R.string.badge_multilingual else R.string.badge_english_only)
+
     private val _state = MutableStateFlow(build())
     val state: StateFlow<ScribUiState> = _state
 
@@ -135,7 +140,7 @@ class ScribViewModel(app: Application) : AndroidViewModel(app) {
         val standard = if (!BuildConfig.LOCAL_MODELS) emptyList() else ModelCatalog.MODELS.map { m ->
             ModelRow(
                 id = m.fileName, name = m.displayName,
-                badge = str(if (m.multilingual) R.string.badge_multilingual else R.string.badge_english_only),
+                badge = modelBadge(m.fileName, m.multilingual),
                 multilingual = m.multilingual,
                 sizeMb = (m.approxBytes / 1_000_000).toInt(), tier = m.tier,
                 recommended = m.recommended, custom = false,
@@ -149,10 +154,10 @@ class ScribViewModel(app: Application) : AndroidViewModel(app) {
             downloads.forEach { (f, p) -> if (p.model?.custom == true) customFiles.add(f) }
         }
         val custom = customFiles.map { f ->
-            val multi = !ModelCatalog.isEnglishOnly(f)
+            val multi = ModelCatalog.isMultilingual(f)
             ModelRow(
                 id = f, name = f.removePrefix("ggml-").removeSuffix(".bin").removeSuffix(".gguf"),
-                badge = str(if (multi) R.string.badge_multilingual else R.string.badge_english_only),
+                badge = modelBadge(f, multi),
                 multilingual = multi, sizeMb = 0,
                 tier = downloads[f]?.model?.tier ?: 3, recommended = false, custom = true,
                 state = stateOf(f), progress = downloads[f]?.pct ?: 0,
@@ -165,7 +170,7 @@ class ScribViewModel(app: Application) : AndroidViewModel(app) {
                 0,
                 ModelRow(
                     id = id, name = name, badge = str(R.string.badge_external),
-                    multilingual = !ModelCatalog.isEnglishOnly(name),
+                    multilingual = ModelCatalog.isMultilingual(name),
                     sizeMb = (ModelManager.externalModelSize(ctx) / 1_000_000).toInt(),
                     tier = 3, recommended = false, custom = false,
                     state = if (id == active) RowState.Active else RowState.Installed, progress = 0,

@@ -8,6 +8,31 @@ if (ANDROID_ABI STREQUAL "arm64-v8a")
     set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
 endif ()
 
+include(ExternalProject)
+get_filename_component(SCRIB_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../.." ABSOLUTE)
+set(SCRIB_AUDIO_BUILD "${CMAKE_CURRENT_BINARY_DIR}/scrib-audio")
+set(SCRIB_AUDIO_LIBRARY "${SCRIB_AUDIO_BUILD}/lib/libscrib_audiocpp.so")
+ExternalProject_Add(scrib_audio_build
+    SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../audio"
+    BINARY_DIR "${SCRIB_AUDIO_BUILD}"
+    CMAKE_ARGS
+        "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+        "-DANDROID_ABI=${ANDROID_ABI}"
+        "-DANDROID_PLATFORM=${ANDROID_PLATFORM}"
+        "-DANDROID_STL=c++_static"
+        "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+        "-DCMAKE_BUILD_TYPE=Release"
+        "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target audiocpp
+    BUILD_BYPRODUCTS "${SCRIB_AUDIO_LIBRARY}"
+    BUILD_ALWAYS TRUE
+    INSTALL_COMMAND "")
+add_library(scrib_audiocpp SHARED IMPORTED)
+set_target_properties(scrib_audiocpp PROPERTIES
+    IMPORTED_LOCATION "${SCRIB_AUDIO_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${SCRIB_ROOT}/audio.cpp/include")
+add_dependencies(scrib_audiocpp scrib_audio_build)
+
 add_library(scrib_transcribe SHARED
     "${CMAKE_CURRENT_LIST_DIR}/transcribe_jni.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/silero_vad.cpp")
@@ -26,7 +51,7 @@ set_target_properties(scrib_transcribe PROPERTIES
 
 find_library(log-lib log)
 
-target_link_libraries(scrib_transcribe PRIVATE transcribe ggml ggml-base ${log-lib} android)
+target_link_libraries(scrib_transcribe PRIVATE transcribe ggml ggml-base scrib_audiocpp ${log-lib} android)
 
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(scrib_transcribe PRIVATE

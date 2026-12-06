@@ -75,6 +75,21 @@ object ModelCatalog {
 
     fun byFileName(fileName: String): WhisperModel? = MODELS.firstOrNull { it.fileName == fileName }
 
+    private val GIGAAM_VERSION = Regex("gigaam[-_]v([34])(?:[-_.]|$)", RegexOption.IGNORE_CASE)
+    private val GIGAAM_V3_LANGUAGES = listOf("ru")
+    private val GIGAAM_V4_LANGUAGES = listOf("ru", "en")
+
+    // Filename hints cover imports before loading; native metadata takes precedence once loaded.
+    fun gigaamLanguages(fileName: String): List<String>? =
+        when (GIGAAM_VERSION.find(fileName)?.groupValues?.get(1)) {
+            "3" -> GIGAAM_V3_LANGUAGES
+            "4" -> GIGAAM_V4_LANGUAGES
+            else -> null
+        }
+
+    fun isMultilingual(fileName: String): Boolean =
+        gigaamLanguages(fileName)?.let { it.size > 1 } ?: !isEnglishOnly(fileName)
+
     fun isEnglishOnly(fileName: String): Boolean {
         val name = fileName.lowercase()
         if (name.contains(".en-") || name.contains(".en.") || name.endsWith(".en.bin")) {
@@ -82,7 +97,7 @@ object ModelCatalog {
         }
         // A gguf file carries the quant in its name rather than a language marker, so the families
         // that only ever transcribe English are recognised by what they are called.
-        return name.contains("moonshine") || name.contains("gigaam") || name.contains("110m")
+        return name.contains("moonshine") || name.contains("110m")
     }
 
     fun customModel(fileName: String, url: String): WhisperModel = WhisperModel(
@@ -91,7 +106,7 @@ object ModelCatalog {
         fileName = fileName,
         url = url,
         approxBytes = 0,
-        multilingual = !isEnglishOnly(fileName),
+        multilingual = isMultilingual(fileName),
         tier = 3,
         custom = true
     )

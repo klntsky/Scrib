@@ -14,6 +14,10 @@
 #endif
 #endif
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +27,7 @@
 #include <vector>
 
 #include "transcribe.h"
+#include "audiocpp.h"
 #include "silero_vad.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -94,6 +99,9 @@ namespace {
 
 struct loaded_model {
     transcribe_model                   *model = nullptr;
+    audiocpp_model                     *audio_model = nullptr;
+
+    ~loaded_model() { audiocpp_model_free(audio_model); }
     std::string                         arch;
     std::string                         variant;
     std::vector<std::string>            languages;
@@ -109,6 +117,21 @@ struct loaded_model {
 
 struct live_session {
     transcribe_session *session = nullptr;
+    audiocpp_session *audio_session = nullptr;
+    audiocpp_result *audio_result = nullptr;
+    audiocpp_event *audio_event = nullptr;
+    void *audio_abort = nullptr;
+    std::string audio_text;
+    int64_t audio_frames = 0;
+    int audio_revision = 0;
+    bool audio_active = false;
+    bool audio_aborted = false;
+
+    ~live_session() {
+        audiocpp_event_free(audio_event);
+        audiocpp_result_free(audio_result);
+        audiocpp_session_free(audio_session);
+    }
 };
 
 struct abort_flag {
@@ -193,6 +216,267 @@ void throw_status(JNIEnv *env, const char *what, transcribe_status status) {
     env->ThrowNew(env->FindClass("java/lang/RuntimeException"), message);
 }
 
+// audio.cpp GGUFs embed their model contract; the filename is not an identifier.
+bool is_audio_gigaam(const gguf_context *ctx) {
+    const int64_t key = gguf_find_key(ctx, "audiocpp.model_spec.family");
+    return key >= 0 && gguf_get_kv_type(ctx, key) == GGUF_TYPE_STRING &&
+           std::strcmp(gguf_get_val_str(ctx, key), "gigaam_asr") == 0;
+}
+
+bool is_audio_gigaam(const std::string &path) {
+    gguf_init_params params = {true, nullptr};
+    gguf_context *ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        return false;
+    }
+    const bool matches = is_audio_gigaam(ctx);
+    gguf_free(ctx);
+    return matches;
+}
+
+bool audio_check(JNIEnv *env, audiocpp_status status, const char *what) {
+    if (status == AUDIOCPP_OK) {
+        return true;
+    }
+    // Capture the thread-local detail before any other audio.cpp call.
+    const std::string detail = audiocpp_last_error();
+    const std::string message = std::string(what) + ": " +
+            audiocpp_status_string(status) + " (" + std::to_string(status) + "): " + detail;
+    env->ThrowNew(env->FindClass(status == AUDIOCPP_ERR_OUT_OF_MEMORY
+                               ? "java/lang/OutOfMemoryError" : "java/lang/RuntimeException"),
+                  message.c_str());
+    return false;
+}
+
+void audio_clear_results(live_session *live) {
+    audiocpp_event_free(live->audio_event);
+    live->audio_event = nullptr;
+    audiocpp_result_free(live->audio_result);
+    live->audio_result = nullptr;
+    live->audio_abort = nullptr;
+    live->audio_text.clear();
+    live->audio_frames = 0;
+    live->audio_revision = 0;
+    live->audio_active = false;
+    live->audio_aborted = false;
+}
+
+bool audio_reset(JNIEnv *env, live_session *live) {
+    audio_clear_results(live);
+    return audio_check(env, audiocpp_stream_reset(live->audio_session), "reset GigaAM stream");
+}
+
+int audio_failure(JNIEnv *env, live_session *live, audiocpp_status status, const char *what) {
+    audio_check(env, status, what);
+    audio_clear_results(live);
+    // Preserve the original error if cleanup also fails.
+    audiocpp_stream_reset(live->audio_session);
+    return TRANSCRIBE_ERR_BACKEND;
+}
+
+bool audio_cancelled(JNIEnv *env, live_session *live) {
+    if (live->audio_aborted) {
+        return true;
+    }
+    if (!abort_reached(live->audio_abort)) {
+        return false;
+    }
+    audio_reset(env, live);
+    live->audio_aborted = true;
+    return true;
+}
+
+bool read_pcm(JNIEnv *env, jobject buffer, jint samples, const float **pcm) {
+    if (buffer == nullptr || samples < 0 ||
+        !env->IsInstanceOf(buffer, env->FindClass("java/nio/ByteBuffer")) ||
+        env->GetDirectBufferCapacity(buffer) <
+                static_cast<jlong>(samples) * static_cast<jlong>(sizeof(float))) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),
+                      "expected a direct ByteBuffer containing sampleCount float32 samples");
+        return false;
+    }
+    *pcm = static_cast<const float *>(env->GetDirectBufferAddress(buffer));
+    if ((samples > 0 && *pcm == nullptr) ||
+        reinterpret_cast<uintptr_t>(*pcm) % alignof(float) != 0) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),
+                      "buffer is not direct or float32-aligned");
+        return false;
+    }
+    return true;
+}
+
+int audio_begin(JNIEnv *env, live_session *live, const std::string &language, int task, void *flag) {
+    if (!audio_reset(env, live)) {
+        return TRANSCRIBE_ERR_BACKEND;
+    }
+    live->audio_abort = flag;
+    if (audio_cancelled(env, live)) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+    if (task != 0 || (!language.empty() && language != "auto" && language != "ru" && language != "en")) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),
+                      "GigaAM supports transcription in ru/en, not translation");
+        return task != 0 ? TRANSCRIBE_ERR_UNSUPPORTED_TASK : TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
+    }
+    std::unique_ptr<audiocpp_request, decltype(&audiocpp_request_free)>
+            request(audiocpp_request_create(), audiocpp_request_free);
+    if (request == nullptr) {
+        return audio_failure(env, live, AUDIOCPP_ERR_OUT_OF_MEMORY, "create GigaAM request");
+    }
+    audiocpp_status status = audiocpp_request_set_option(request.get(), "return_timestamps", "true");
+    if (status == AUDIOCPP_OK && !language.empty() && language != "auto") {
+        status = audiocpp_request_set_option(request.get(), "language", language.c_str());
+    }
+    if (status == AUDIOCPP_OK) {
+        status = audiocpp_stream_start(live->audio_session, request.get());
+    }
+    if (status != AUDIOCPP_OK) {
+        return audio_failure(env, live, status, "begin GigaAM stream");
+    }
+    live->audio_active = true;
+    return audio_cancelled(env, live) ? TRANSCRIBE_ERR_ABORTED : TRANSCRIBE_OK;
+}
+
+int audio_feed(JNIEnv *env, live_session *live, const float *pcm, jint samples) {
+    if (audio_cancelled(env, live)) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+    if (!live->audio_active) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "GigaAM stream is not active");
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    // The C ABI has no abort callback. Never give it a full-file inference:
+    // at most 320 ms can be queued between cancellation checks.
+    constexpr int chunk_frames = 16000 * 320 / 1000;
+    for (int offset = 0; offset < samples;) {
+        if (audio_cancelled(env, live)) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const int count = std::min(chunk_frames, samples - offset);
+        for (int i = 0; i < count; ++i) {
+            if (!std::isfinite(pcm[offset + i])) {
+                audio_reset(env, live);
+                if (!env->ExceptionCheck()) {
+                    env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "non-finite PCM sample");
+                }
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            }
+        }
+        audiocpp_event *event = nullptr;
+        const auto status = audiocpp_stream_push(live->audio_session, pcm + offset, count,
+                                                16000, 1, live->audio_frames, &event);
+        if (status != AUDIOCPP_OK) {
+            audiocpp_event_free(event);
+            return audio_failure(env, live, status, "feed GigaAM stream");
+        }
+        live->audio_frames += count;
+        offset += count;
+        if (audio_cancelled(env, live)) {
+            audiocpp_event_free(event);
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const auto *view = audiocpp_event_as_result(event);
+        const char *delta = nullptr;
+        const auto text_status = audiocpp_result_text(view, &delta, nullptr);
+        if (text_status != AUDIOCPP_OK && text_status != AUDIOCPP_ERR_NOT_AVAILABLE) {
+            // Capture the error before freeing the producing event.
+            const int result = audio_failure(env, live, text_status, "read GigaAM event");
+            audiocpp_event_free(event);
+            return result;
+        }
+        const bool text_changed = delta != nullptr && delta[0] != '\0';
+        if (text_changed) {
+            live->audio_text += delta;
+        }
+        // GigaAM events contain text deltas but cumulative completed words.
+        // Empty events between encoder chunks must not erase the last snapshot.
+        if (text_changed || audiocpp_result_word_count(view) > 0) {
+            audiocpp_event_free(live->audio_event);
+            live->audio_event = event;
+            ++live->audio_revision;
+        } else {
+            audiocpp_event_free(event);
+        }
+    }
+    return TRANSCRIBE_OK;
+}
+
+int audio_finish(JNIEnv *env, live_session *live) {
+    if (audio_cancelled(env, live)) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+    if (!live->audio_active) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "GigaAM stream is not active");
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    // Flush the final partial encoder chunk, including sub-320 ms inputs.
+    const auto status = audiocpp_stream_finish(live->audio_session, &live->audio_result);
+    if (status != AUDIOCPP_OK) {
+        return audio_failure(env, live, status, "finish GigaAM stream");
+    }
+    if (audio_cancelled(env, live)) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+    const char *text = nullptr;
+    const auto text_status = audiocpp_result_text(live->audio_result, &text, nullptr);
+    if (text_status != AUDIOCPP_OK && text_status != AUDIOCPP_ERR_NOT_AVAILABLE) {
+        return audio_failure(env, live, text_status, "read GigaAM result");
+    }
+    live->audio_text = text == nullptr ? "" : text;
+    audiocpp_event_free(live->audio_event);
+    live->audio_event = nullptr;
+    live->audio_active = false;
+    live->audio_abort = nullptr;
+    ++live->audio_revision;
+    return TRANSCRIBE_OK;
+}
+
+const audiocpp_result *audio_view(const live_session *live) {
+    return live->audio_result != nullptr ? live->audio_result : audiocpp_event_as_result(live->audio_event);
+}
+
+int segment_count(const live_session *live) {
+    if (live == nullptr) return 0;
+    return live->audio_session == nullptr ? transcribe_n_segments(live->session)
+                                         : (live->audio_text.empty() ? 0 : 1);
+}
+
+int word_count(const live_session *live) {
+    if (live == nullptr) return 0;
+    return live->audio_session == nullptr ? transcribe_n_words(live->session)
+                                         : static_cast<int>(audiocpp_result_word_count(audio_view(live)));
+}
+
+bool get_segment(const live_session *live, int index, transcribe_segment *segment) {
+    if (live->audio_session == nullptr) {
+        return transcribe_get_segment(live->session, index, segment) == TRANSCRIBE_OK;
+    }
+    if (index != 0 || live->audio_text.empty()) return false;
+    // Without endpoint VAD, GigaAM returns one utterance and word timestamps,
+    // not speech segments. Preserve that utterance rather than dropping text.
+    segment->text = live->audio_text.c_str();
+    segment->t0_ms = 0;
+    segment->t1_ms = live->audio_frames / 16;
+    segment->first_word = 0;
+    segment->n_words = word_count(live);
+    return true;
+}
+
+bool get_word(JNIEnv *env, const live_session *live, int index, transcribe_word *word) {
+    if (live->audio_session == nullptr) {
+        return transcribe_get_word(live->session, index, word) == TRANSCRIBE_OK;
+    }
+    if (index < 0 || index >= word_count(live)) return false;
+    int64_t start = 0, end = 0;
+    if (!audio_check(env, audiocpp_result_word(audio_view(live), index, &word->text,
+                                              &start, &end, nullptr), "read GigaAM word")) {
+        return false;
+    }
+    word->t0_ms = std::max<int64_t>(0, std::min(start, live->audio_frames)) / 16;
+    word->t1_ms = std::max<int64_t>(0, std::min(end, live->audio_frames)) / 16;
+    return true;
+}
+
 }
 
 extern "C" {
@@ -275,8 +559,10 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeModelUsesVad(JNIEn
         return JNI_TRUE;
     }
     const int64_t key = gguf_find_key(ctx, "general.architecture");
-    const char *arch = key < 0 ? nullptr : gguf_get_val_str(ctx, key);
-    const bool uses_vad = arch == nullptr || std::strcmp(arch, "parakeet") != 0;
+    const char *arch = key < 0 || gguf_get_kv_type(ctx, key) != GGUF_TYPE_STRING
+                       ? nullptr : gguf_get_val_str(ctx, key);
+    const bool uses_vad = !is_audio_gigaam(ctx) &&
+                         (arch == nullptr || std::strcmp(arch, "parakeet") != 0);
     if (arch != nullptr) {
         __android_log_print(ANDROID_LOG_INFO, TAG, "%s is %s", file.c_str(), arch);
     }
@@ -288,6 +574,35 @@ JNIEXPORT jlong JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeModelLoad(JNIEnv *env, jobject, jstring path) {
     load_cpu_backend();
     const std::string file = to_std(env, path);
+    if (is_audio_gigaam(file)) {
+        std::unique_ptr<loaded_model> held(new (std::nothrow) loaded_model());
+        if (held == nullptr) {
+            env->ThrowNew(env->FindClass("java/lang/OutOfMemoryError"), "model holder");
+            return 0;
+        }
+        audiocpp_registry *registry = nullptr;
+        if (!audio_check(env, audiocpp_registry_create(nullptr, &registry), "create audio.cpp registry")) {
+            return 0;
+        }
+        const audiocpp_model_config config = {"gigaam_asr", nullptr, nullptr, nullptr};
+        const bool loaded = audio_check(env,
+                audiocpp_model_load(registry, file.c_str(), &config, nullptr, &held->audio_model),
+                "load GigaAM model");
+        audiocpp_registry_free(registry);
+        if (!loaded) return 0;
+        held->arch = "gigaam";
+        held->variant = "v4-rnnt";
+        held->streaming = audiocpp_model_supports(held->audio_model, "asr", "streaming") != 0;
+        held->long_form = true;
+        held->max_timestamps = TRANSCRIBE_TIMESTAMPS_WORD;
+        for (size_t i = 0; i < audiocpp_model_language_count(held->audio_model); ++i) {
+            const char *language = nullptr;
+            if (!audio_check(env, audiocpp_model_language(held->audio_model, i, &language),
+                             "read GigaAM language")) return 0;
+            held->languages.emplace_back(language);
+        }
+        return reinterpret_cast<jlong>(held.release());
+    }
     transcribe_model *model = nullptr;
     transcribe_model_load_params params;
     transcribe_model_load_params_init(&params);
@@ -343,6 +658,9 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeModelBackend(JNIEn
     auto *held = reinterpret_cast<loaded_model *>(ptr);
     if (held == nullptr) {
         return nullptr;
+    }
+    if (held->audio_model != nullptr) {
+        return env->NewStringUTF("cpu");
     }
     const char *backend = transcribe_model_backend(held->model);
     return backend == nullptr ? nullptr : env->NewStringUTF(backend);
@@ -403,6 +721,27 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSessionOpen(JNIEnv
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "no model");
         return 0;
     }
+    if (held->audio_model != nullptr) {
+        std::unique_ptr<live_session> live(new (std::nothrow) live_session());
+        if (live == nullptr) {
+            env->ThrowNew(env->FindClass("java/lang/OutOfMemoryError"), "session holder");
+            return 0;
+        }
+        std::unique_ptr<audiocpp_options, decltype(&audiocpp_options_free)>
+                options(audiocpp_options_create(), audiocpp_options_free);
+        if (options == nullptr) {
+            audio_check(env, AUDIOCPP_ERR_OUT_OF_MEMORY, "create GigaAM session options");
+            return 0;
+        }
+        if (!audio_check(env, audiocpp_options_set(options.get(), "gigaam_asr.head", "e2e"),
+                         "set GigaAM head") ||
+            !audio_check(env, audiocpp_options_set(options.get(), "gigaam_asr.future_context_ms", "320"),
+                         "set GigaAM future context")) return 0;
+        const audiocpp_backend_config backend = {"cpu", 0, threads};
+        if (!audio_check(env, audiocpp_session_create(held->audio_model, "asr", "streaming",
+                &backend, options.get(), &live->audio_session), "open GigaAM session")) return 0;
+        return reinterpret_cast<jlong>(live.release());
+    }
     transcribe_session_params params;
     transcribe_session_params_init(&params);
     params.n_threads = threads;
@@ -440,6 +779,10 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSessionAttachAbort
     if (live == nullptr) {
         return;
     }
+    if (live->audio_session != nullptr) {
+        live->audio_abort = reinterpret_cast<void *>(flagPtr);
+        return;
+    }
     transcribe_set_abort_callback(live->session, abort_reached, reinterpret_cast<void *>(flagPtr));
 }
 
@@ -449,18 +792,29 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeRun(JNIEnv *env, j
                                                     jstring prompt, jint task, jlong flagPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
     auto *held = reinterpret_cast<loaded_model *>(modelPtr);
-    if (live == nullptr || buffer == nullptr) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "no session or buffer");
+    if (live == nullptr) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "no session");
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    const auto *pcm = static_cast<const float *>(env->GetDirectBufferAddress(buffer));
-    if (pcm == nullptr) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "buffer is not direct");
-        return TRANSCRIBE_ERR_INVALID_ARG;
+    const float *pcm = nullptr;
+    if (live->audio_session != nullptr) {
+        const int status = audio_begin(env, live, to_std_or_empty(env, language), task,
+                                       reinterpret_cast<void *>(flagPtr));
+        if (status != TRANSCRIBE_OK) return status;
+        if (!read_pcm(env, buffer, sampleCount, &pcm)) {
+            audio_clear_results(live);
+            audiocpp_stream_reset(live->audio_session);
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        const int fed = audio_feed(env, live, pcm, sampleCount);
+        return fed == TRANSCRIBE_OK ? audio_finish(env, live) : fed;
     }
+    if (!read_pcm(env, buffer, sampleCount, &pcm)) return TRANSCRIBE_ERR_INVALID_ARG;
     transcribe_set_abort_callback(live->session, abort_reached, reinterpret_cast<void *>(flagPtr));
     transcribe_run_params params;
-    fill_run_params(held, &params, to_std_or_empty(env, language), to_std_or_empty(env, prompt), task);
+    const auto lang = to_std_or_empty(env, language);
+    const auto context = to_std_or_empty(env, prompt);
+    fill_run_params(held, &params, lang, context, task);
     return static_cast<jint>(transcribe_run(live->session, pcm, sampleCount, &params));
 }
 
@@ -470,6 +824,9 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeFullText(JNIEnv *e
     if (live == nullptr) {
         return nullptr;
     }
+    if (live->audio_session != nullptr) {
+        return from_std(env, live->audio_text);
+    }
     const char *text = transcribe_full_text(live->session);
     return text == nullptr ? nullptr : env->NewStringUTF(text);
 }
@@ -477,7 +834,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeFullText(JNIEnv *e
 JNIEXPORT jstring JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeDetectedLanguage(JNIEnv *env, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    if (live == nullptr) {
+    if (live == nullptr || live->audio_session != nullptr) {
         return nullptr;
     }
     const char *language = transcribe_detected_language(live->session);
@@ -487,7 +844,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeDetectedLanguage(J
 JNIEXPORT jint JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSegmentCount(JNIEnv *, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    return live == nullptr ? 0 : transcribe_n_segments(live->session);
+    return segment_count(live);
 }
 
 JNIEXPORT jstring JNICALL
@@ -498,7 +855,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSegmentText(JNIEnv
     }
     transcribe_segment segment;
     transcribe_segment_init(&segment);
-    if (transcribe_get_segment(live->session, index, &segment) != TRANSCRIBE_OK) {
+    if (!get_segment(live, index, &segment)) {
         return nullptr;
     }
     return segment.text == nullptr ? nullptr : env->NewStringUTF(segment.text);
@@ -508,8 +865,8 @@ JNIEXPORT jlongArray JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSegmentBounds(JNIEnv *env, jobject, jlong sessionPtr,
                                                               jint fromIndex) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    const jint count = live == nullptr ? 0 : transcribe_n_segments(live->session);
-    if (count <= fromIndex) {
+    const jint count = segment_count(live);
+    if (fromIndex < 0 || count <= fromIndex) {
         return env->NewLongArray(0);
     }
     std::vector<jlong> bounds;
@@ -517,7 +874,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSegmentBounds(JNIE
     for (jint i = fromIndex; i < count; ++i) {
         transcribe_segment segment;
         transcribe_segment_init(&segment);
-        if (transcribe_get_segment(live->session, i, &segment) != TRANSCRIBE_OK) {
+        if (!get_segment(live, i, &segment)) {
             bounds.push_back(0);
             bounds.push_back(0);
             continue;
@@ -535,8 +892,8 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSegmentWordRanges(
                                                               jlong sessionPtr,
                                                               jint fromIndex) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    const jint count = live == nullptr ? 0 : transcribe_n_segments(live->session);
-    if (count <= fromIndex) {
+    const jint count = segment_count(live);
+    if (fromIndex < 0 || count <= fromIndex) {
         return env->NewIntArray(0);
     }
     std::vector<jint> ranges;
@@ -544,7 +901,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeSegmentWordRanges(
     for (jint i = fromIndex; i < count; ++i) {
         transcribe_segment segment;
         transcribe_segment_init(&segment);
-        if (transcribe_get_segment(live->session, i, &segment) != TRANSCRIBE_OK) {
+        if (!get_segment(live, i, &segment)) {
             ranges.push_back(0);
             ranges.push_back(0);
             continue;
@@ -561,8 +918,8 @@ JNIEXPORT jlongArray JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeWordBounds(JNIEnv *env, jobject, jlong sessionPtr,
                                                               jint fromIndex) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    const jint count = live == nullptr ? 0 : transcribe_n_words(live->session);
-    if (count <= fromIndex) {
+    const jint count = word_count(live);
+    if (fromIndex < 0 || count <= fromIndex) {
         return env->NewLongArray(0);
     }
     std::vector<jlong> bounds;
@@ -570,7 +927,8 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeWordBounds(JNIEnv 
     for (jint i = fromIndex; i < count; ++i) {
         transcribe_word word;
         transcribe_word_init(&word);
-        if (transcribe_get_word(live->session, i, &word) != TRANSCRIBE_OK) {
+        if (!get_word(env, live, i, &word)) {
+            if (env->ExceptionCheck()) return nullptr;
             bounds.push_back(0);
             bounds.push_back(0);
             continue;
@@ -592,7 +950,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeWordText(JNIEnv *e
     }
     transcribe_word word;
     transcribe_word_init(&word);
-    if (transcribe_get_word(live->session, index, &word) != TRANSCRIBE_OK) {
+    if (!get_word(env, live, index, &word)) {
         return nullptr;
     }
     return word.text == nullptr ? nullptr : env->NewStringUTF(word.text);
@@ -601,13 +959,16 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeWordText(JNIEnv *e
 JNIEXPORT jboolean JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeWasAborted(JNIEnv *, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    return live != nullptr && transcribe_was_aborted(live->session) ? JNI_TRUE : JNI_FALSE;
+    return live != nullptr && (live->audio_session != nullptr ? live->audio_aborted
+                              : transcribe_was_aborted(live->session)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeResetTimings(JNIEnv *, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    if (live != nullptr) {
+    // audio.cpp keeps no cumulative timing counters in its C ABI; its stream
+    // timing state starts afresh at each begin. Do not reset an active decode.
+    if (live != nullptr && live->audio_session == nullptr) {
         transcribe_reset_timings(live->session);
     }
 }
@@ -640,9 +1001,15 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamBegin(JNIEnv
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "no session");
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
+    if (live->audio_session != nullptr) {
+        return audio_begin(env, live, to_std_or_empty(env, language), task,
+                           reinterpret_cast<void *>(flagPtr));
+    }
     transcribe_set_abort_callback(live->session, abort_reached, reinterpret_cast<void *>(flagPtr));
     transcribe_run_params run;
-    fill_run_params(held, &run, to_std_or_empty(env, language), to_std_or_empty(env, prompt), task);
+    const auto lang = to_std_or_empty(env, language);
+    const auto context = to_std_or_empty(env, prompt);
+    fill_run_params(held, &run, lang, context, task);
     transcribe_stream_params stream;
     transcribe_stream_params_init(&stream);
     return static_cast<jint>(transcribe_stream_begin(live->session, &run, &stream));
@@ -652,28 +1019,38 @@ JNIEXPORT jint JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamFeed(JNIEnv *env, jobject, jlong sessionPtr,
                                                           jobject buffer, jint sampleCount) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    if (live == nullptr || buffer == nullptr) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "no session or buffer");
+    if (live == nullptr) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "no session");
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    const auto *pcm = static_cast<const float *>(env->GetDirectBufferAddress(buffer));
-    if (pcm == nullptr) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "buffer is not direct");
+    if (live->audio_session != nullptr && audio_cancelled(env, live)) return TRANSCRIBE_ERR_ABORTED;
+    const float *pcm = nullptr;
+    if (!read_pcm(env, buffer, sampleCount, &pcm)) {
+        if (live->audio_session != nullptr) {
+            audio_clear_results(live);
+            audiocpp_stream_reset(live->audio_session);
+        }
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
+    if (live->audio_session != nullptr) return audio_feed(env, live, pcm, sampleCount);
     return static_cast<jint>(transcribe_stream_feed(live->session, pcm, sampleCount, nullptr));
 }
 
 JNIEXPORT jint JNICALL
-Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamFinalize(JNIEnv *, jobject, jlong sessionPtr) {
+Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamFinalize(JNIEnv *env, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
+    if (live != nullptr && live->audio_session != nullptr) return audio_finish(env, live);
     return live == nullptr ? TRANSCRIBE_ERR_INVALID_ARG
                            : static_cast<jint>(transcribe_stream_finalize(live->session, nullptr));
 }
 
 JNIEXPORT void JNICALL
-Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamReset(JNIEnv *, jobject, jlong sessionPtr) {
+Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamReset(JNIEnv *env, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
+    if (live != nullptr && live->audio_session != nullptr) {
+        audio_reset(env, live);
+        return;
+    }
     if (live != nullptr) {
         transcribe_stream_reset(live->session);
     }
@@ -682,7 +1059,8 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamReset(JNIEnv
 JNIEXPORT jint JNICALL
 Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamRevision(JNIEnv *, jobject, jlong sessionPtr) {
     auto *live = reinterpret_cast<live_session *>(sessionPtr);
-    return live == nullptr ? 0 : transcribe_stream_revision(live->session);
+    return live == nullptr ? 0 : live->audio_session != nullptr ? live->audio_revision
+                                                               : transcribe_stream_revision(live->session);
 }
 
 JNIEXPORT jstring JNICALL
@@ -691,6 +1069,7 @@ Java_org_scrib_transcriber_TranscribeLib_00024Companion_nativeStreamCommittedTex
     if (live == nullptr) {
         return nullptr;
     }
+    if (live->audio_session != nullptr) return from_std(env, live->audio_text);
     transcribe_stream_text text;
     transcribe_stream_text_init(&text);
     if (transcribe_stream_get_text(live->session, &text) != TRANSCRIBE_OK) {

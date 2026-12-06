@@ -18,7 +18,7 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
     private var model: TranscribeModel? = null
 
     @Volatile
-    private var session: TranscribeSession? = null
+    private var session: LoadedSession? = null
 
     @Volatile
     private var loadedPath: String? = null
@@ -61,9 +61,9 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
             val abort = TranscribeAbort.create()
             try {
                 cancellation.onCancel { abort.cancel() }
-                val live = session()
+                val (live, info) = session()
                 val audio = RunAudio.whole(samples, sampleCount)
-                val text = runUtterance(live, model()!!.info, audio, 0, sampleCount, language, abort).text
+                val text = runUtterance(live, info, audio, 0, sampleCount, language, abort).text
                 val spoken = live.detectedLanguage ?: language
                 TranscribedSegment(Dictionary.applyReplacements(appContext, text), spoken)
             } finally {
@@ -172,8 +172,7 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
             val alreadyLoaded = loadedPath == activeKey && session != null
             val beforeLoad = processMemory(appContext)
             val loadStartedAt = SystemClock.elapsedRealtime()
-            val live = session()
-            val info = model()!!.info
+            val (live, info) = session()
             val hinted = languageHint?.takeIf { it.isNotEmpty() && it in info.languages }
             val afterLoad = processMemory(appContext)
             onModelLoad(
@@ -314,33 +313,35 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
 
     @Synchronized
     override fun releaseModel() {
-        TranscribeVad.release()
-        session?.release()
+        val live = session
+        val loaded = model
         session = null
-        model?.release()
         model = null
         loadedPath = null
+        try {
+            live?.session?.release()
+        } finally {
+            try {
+                loaded?.release()
+            } finally {
+                TranscribeVad.release()
+            }
+        }
     }
 
+    @Synchronized
     override fun capabilities(): TranscriberCapabilities {
         val activeFile = ModelManager.activeFileName(appContext)
-        val info = loadedModelInfo()
-        val capabilities = TranscriberCapabilities()
+        val capabilities = selectedModelCapabilities(
+            activeFile, ModelManager.activeModelKey(appContext), loadedPath, model?.info
+        )
         capabilities.contractVersion = TranscriptionEngine.CONTRACT_VERSION
         capabilities.engineId = ENGINE_ID
         capabilities.engineVersion = appVersion()
-        capabilities.supportedLanguages = info?.languages?.takeIf { it.isNotEmpty() }?.toTypedArray()
-        capabilities.autoDetectLanguage = info?.languageDetect ?: true
         capabilities.cancellable = true
         capabilities.modelReady = activeFile != null
         capabilities.streaming = true
         return capabilities
-    }
-
-    private fun loadedModelInfo(): TranscribeModelInfo? = try {
-        model?.info
-    } catch (ignore: Throwable) {
-        null
     }
 
     private fun appVersion(): String? = try {
@@ -350,15 +351,18 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
     }
 
     @Synchronized
-    private fun session(): TranscribeSession {
-        session?.let { return it }
+    private fun session(): LoadedSession {
         val loaded = model()
-        return loaded.openSession(CpuConfig.preferredThreadCount).also { session = it }
+        session?.let { return it }
+        return LoadedSession(loaded.openSession(CpuConfig.preferredThreadCount), loaded.info).also { session = it }
     }
 
     @Synchronized
     private fun model(): TranscribeModel {
-        val key = ModelManager.activeModelKey(appContext) ?: throw ModelNotAvailableException()
+        val key = ModelManager.activeModelKey(appContext) ?: run {
+            releaseModel()
+            throw ModelNotAvailableException()
+        }
         model?.let {
             if (loadedPath == key) {
                 return it
@@ -371,6 +375,8 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
         loadedPath = active.key
         return loaded
     }
+
+    private data class LoadedSession(val session: TranscribeSession, val info: TranscribeModelInfo)
 
     // internal only so the range re-base stays unit-testable without a loaded model.
     internal data class RunResult(val text: String, val segments: List<TranscribeSegmentData>)
@@ -494,5 +500,23 @@ class GgmlTranscriptionEngine(private val appContext: Context) : TranscriptionEn
         const val WINDOW_SAMPLES = SAMPLE_RATE * 30
 
         const val MIN_TRANSCRIBABLE_WINDOW_SAMPLES = SAMPLE_RATE
+    }
+}
+
+internal fun selectedModelCapabilities(
+    activeFile: String?,
+    activeKey: String?,
+    loadedKey: String?,
+    loadedInfo: TranscribeModelInfo?
+): TranscriberCapabilities {
+    val info = loadedInfo.takeIf { activeKey != null && activeKey == loadedKey }
+    val languages = if (info != null) {
+        info.languages.takeIf { it.isNotEmpty() }
+    } else {
+        activeFile?.let(ModelCatalog::gigaamLanguages)
+    }
+    return TranscriberCapabilities().apply {
+        supportedLanguages = languages?.toTypedArray()
+        autoDetectLanguage = info?.languageDetect ?: (languages == null)
     }
 }
